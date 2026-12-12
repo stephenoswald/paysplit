@@ -1,0 +1,749 @@
+openapi: 3.1.0
+info:
+  title: PaySplit API
+  version: 1.0.0
+  description: |
+    Versioned JSON API for PaySplit customer clients.
+    API responses include an X-Request-ID correlation header.
+    All monetary values are decimal strings in NGN; internal persistence uses integer kobo.
+    Customer resources require a valid Sanctum bearer token and verified email.
+servers:
+  - url: http://localhost:8000/api/v1
+    description: Local development
+tags:
+  - name: Operations
+  - name: Authentication
+  - name: Profile
+  - name: Collection accounts
+  - name: Financial activity
+  - name: Payouts
+  - name: Notifications
+  - name: Wallets
+  - name: Beneficiaries
+  - name: Split rules
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      security: []
+      summary: API liveness check
+      responses:
+        '200':
+          description: Application is responding
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+  /ready:
+    get:
+      tags: [Operations]
+      security: []
+      summary: Database readiness check
+      description: Checks database connectivity only; it does not assert queue-worker or external-provider health.
+      responses:
+        '200':
+          description: Database is reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, checks]
+                properties:
+                  status: { type: string, const: ready }
+                  checks:
+                    type: object
+                    properties:
+                      database: { type: string, const: ok }
+        '503':
+          description: Database is unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, checks]
+                properties:
+                  status: { type: string, const: unavailable }
+                  checks:
+                    type: object
+                    properties:
+                      database: { type: string, const: unavailable }
+  /auth/register:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Register a customer and issue an initial verification-limited token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [first_name, last_name, email, password, password_confirmation]
+              properties:
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12 }
+                password_confirmation: { type: string }
+      responses:
+        '201':
+          description: Account created; verification email dispatched
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { description: Too many registration attempts }
+  /auth/login:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Sign in and issue a personal access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '403': { description: Email verification required }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { description: Too many login attempts }
+  /auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Revoke the current bearer token only
+      responses:
+        '200': { description: Current token revoked }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /me:
+    get:
+      tags: [Authentication]
+      summary: Return the authenticated user
+      responses:
+        '200': { description: Authenticated user }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /auth/password/forgot:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Request a password reset link
+      description: Always returns the same message to avoid revealing whether an email address has an account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { description: Generic reset-link response }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { description: Too many reset requests }
+  /auth/password/reset:
+    post:
+      tags: [Authentication]
+      security: []
+      summary: Reset a password using a valid reset token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, email, password, password_confirmation]
+              properties:
+                token: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12 }
+                password_confirmation: { type: string }
+      responses:
+        '200': { description: Password changed and all existing API tokens revoked }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /email/verify/{id}/{hash}:
+    get:
+      tags: [Authentication]
+      security: []
+      summary: Complete email verification using a signed, expiring link
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: hash
+          in: path
+          required: true
+          schema: { type: string }
+        - name: expires
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: signature
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Email verified }
+        '403': { description: 'Invalid or expired signature or email hash mismatch' }
+  /email/verification-notification:
+    post:
+      tags: [Authentication]
+      summary: Resend the verification email
+      responses:
+        '200': { description: Verification notification queued or address already verified }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '429': { description: Too many verification requests }
+  /collection-account/onboarding/notice:
+    get:
+      tags: [Collection accounts]
+      summary: Read the Test-mode identity disclosure
+      responses:
+        '200':
+          description: Data shared with Paystack and consent requirement
+          content:
+            application/json:
+              schema: { type: object }
+  /collection-account/onboarding:
+    post:
+      tags: [Collection accounts]
+      summary: Start or resume Test-mode customer identity onboarding
+      description: Requires test data authorized for sandbox use and explicit user consent. BVN and bank account number are sent to Paystack and are not persisted by PaySplit. Reuses an idempotency key only for the same identity payload.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 100 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [first_name, last_name, phone, account_number, bvn, bank_code, consent]
+              properties:
+                first_name: { type: string, maxLength: 60 }
+                last_name: { type: string, maxLength: 60 }
+                phone: { type: string, pattern: '^\+[1-9][0-9]{7,14}$' }
+                account_number: { type: string, pattern: '^\d{10}$' }
+                bvn: { type: string, pattern: '^\d{11}$' }
+                bank_code: { type: string, pattern: '^[0-9]{2,8}$' }
+                consent: { type: boolean, const: true }
+      responses:
+        '202': { description: Onboarding state; identity is not considered verified until Paystack Fetch Customer confirms it }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { description: Too many onboarding requests }
+  /collection-account:
+    get:
+      tags: [Collection accounts]
+      summary: Get the latest owned collection-account status and masked details
+      responses:
+        '200': { description: Collection account and identity confirmation provenance }
+        '404': { description: No collection account exists }
+  /dashboard/summary:
+    get:
+      tags: [Financial activity]
+      summary: Get owner-scoped expected salary date, balances, month totals and recent activity
+      responses:
+        '200': { description: Dashboard summary; expected dates do not initiate payments }
+  /statements.csv:
+    get:
+      tags: [Financial activity]
+      summary: Download a reconciled CSV statement
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200': { description: CSV statement for confirmed salary payments, content: { text/csv: { schema: { type: string } } } }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /account/data-export:
+    get:
+      tags: [Profile]
+      summary: Download the authenticated user's owner-scoped account and financial data
+      responses:
+        '200': { description: JSON export; sensitive account numbers remain masked }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /salary-payments:
+    get:
+      tags: [Financial activity]
+      summary: List the authenticated user's salary payment history
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - { name: status, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: search, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { description: Filtered and paginated salary payments }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /salary-payments/{salaryPayment}:
+    get:
+      tags: [Financial activity]
+      summary: Read one owned salary payment and linked split result
+      parameters:
+        - { name: salaryPayment, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Salary payment details }
+        '404': { description: Salary payment not found for this user }
+  /salary-payments/{salaryPayment}/receipt:
+    get:
+      tags: [Financial activity]
+      summary: Download an owned salary payment receipt as JSON
+      parameters:
+        - { name: salaryPayment, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Downloadable JSON receipt }
+        '404': { description: Salary payment not found for this user }
+  /split-executions:
+    get:
+      tags: [Financial activity]
+      summary: List immutable salary split executions and masked destination snapshots
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - { name: status, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: search, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200': { description: Filtered and paginated split execution history }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /split-executions/{splitExecution}:
+    get:
+      tags: [Financial activity]
+      summary: Read one owned split execution with masked allocations
+      parameters:
+        - { name: splitExecution, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Split execution detail }
+        '404': { description: Execution not found for this user }
+  /wallets/{wallet}/balance:
+    get:
+      tags: [Wallets]
+      summary: Read an owned wallet's ledger-derived balance
+      parameters:
+        - name: wallet
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Balance as a decimal string and currency }
+        '404': { description: Wallet not found for this user }
+  /beneficiaries/{beneficiary}/balance:
+    get:
+      tags: [Beneficiaries]
+      summary: Read an owned beneficiary's ledger-derived balances
+      parameters:
+        - name: beneficiary
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: 'Payable, in-flight, reserved and available amounts' }
+        '404': { description: Beneficiary not found for this user }
+  /beneficiaries/{beneficiary}/resolve:
+    post:
+      tags: [Beneficiaries]
+      summary: Resolve bank details and register a Test-mode transfer recipient
+      parameters:
+        - name: beneficiary
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Verified beneficiary with masked account number }
+        '404': { description: Beneficiary not found for this user }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { description: Provider resolution or recipient creation failed }
+  /payout-transfers:
+    get:
+      tags: [Payouts]
+      summary: List the authenticated user's payout requests
+      parameters:
+        - $ref: '#/components/parameters/Page'
+      responses:
+        '200': { description: Paginated payouts }
+    post:
+      tags: [Payouts]
+      summary: Request an idempotent Test-mode payout
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 8, maxLength: 100 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [beneficiary_uuid, amount]
+              properties:
+                beneficiary_uuid: { type: string, format: uuid }
+                amount: { type: string, pattern: '^\d{1,12}(?:\.\d{1,2})?$' }
+      responses:
+        '202': { description: Payout accepted for asynchronous processing }
+        '200': { description: Existing idempotent payout returned }
+        '409': { description: Idempotency key reused with different details }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /payout-transfers/{payout_transfer}:
+    get:
+      tags: [Payouts]
+      summary: Read an owned payout's current provider-confirmed state
+      parameters:
+        - name: payout_transfer
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Payout state }
+        '404': { description: Payout not found for this user }
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: List the authenticated user's in-app financial notifications
+      parameters:
+        - $ref: '#/components/parameters/Page'
+      responses:
+        '200': { description: Paginated notifications }
+  /notification-preferences:
+    get:
+      tags: [Notifications]
+      summary: Read per-event email and in-app preferences
+      responses:
+        '200': { description: 'Effective preferences; channels default to enabled, but email delivery is not enabled yet' }
+    patch:
+      tags: [Notifications]
+      summary: Update per-event email and in-app preferences
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: object, additionalProperties: { type: boolean } }
+                in_app: { type: object, additionalProperties: { type: boolean } }
+      responses:
+        '200': { description: Updated effective preferences }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /notifications/{notification}/read:
+    patch:
+      tags: [Notifications]
+      summary: Mark an owned notification as read
+      parameters:
+        - name: notification
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Notification read timestamp }
+        '404': { description: Notification not found for this user }
+  /profile:
+    get:
+      tags: [Profile]
+      summary: Get profile and verification status
+      responses:
+        '200': { description: Profile details }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { description: Email verification required }
+    put:
+      tags: [Profile]
+      summary: Update country, phone and optional expected salary day
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [country_code, phone_number]
+              properties:
+                country_code: { type: string, pattern: '^[A-Z]{2}$', example: NG }
+                expected_salary_day: { type: [integer, 'null'], minimum: 1, maximum: 31, description: Expected calendar day; this does not trigger payment processing }
+                phone_number: { type: string, pattern: '^\\+[1-9][0-9]{7,14}$', example: '+2348012345678' }
+      responses:
+        '200': { description: Updated profile }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /wallets:
+    get:
+      tags: [Wallets]
+      summary: List the authenticated user's wallets
+      parameters:
+        - $ref: '#/components/parameters/Page'
+      responses:
+        '200':
+          description: Paginated wallet list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaginatedWallets' }
+    post:
+      tags: [Wallets]
+      summary: Create a wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, category]
+              properties:
+                name: { type: string, maxLength: 100 }
+                category: { type: string, maxLength: 50 }
+                description: { type: [string, 'null'], maxLength: 1000 }
+                target_amount: { type: [string, 'null'], pattern: '^\\d{1,12}(?:\\.\\d{1,2})?$' }
+      responses:
+        '201': { description: Wallet created }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /wallets/{wallet}:
+    parameters:
+      - name: wallet
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Wallets]
+      summary: Get one owned wallet
+      responses:
+        '200': { description: Wallet details }
+        '404': { description: Wallet not found for this user }
+    put:
+      tags: [Wallets]
+      summary: Update an owned wallet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, category]
+              properties:
+                name: { type: string, maxLength: 100 }
+                category: { type: string, maxLength: 50 }
+                description: { type: [string, 'null'] }
+                target_amount: { type: [string, 'null'] }
+      responses:
+        '200': { description: Wallet updated }
+        '404': { description: Wallet not found for this user }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Wallets]
+      summary: Archive an owned wallet and pause its split rule
+      responses:
+        '200': { description: Wallet archived }
+        '404': { description: Wallet not found for this user }
+  /beneficiaries:
+    get:
+      tags: [Beneficiaries]
+      summary: List the authenticated user's beneficiaries
+      parameters:
+        - $ref: '#/components/parameters/Page'
+      responses:
+        '200': { description: Paginated beneficiary list; account numbers are masked }
+    post:
+      tags: [Beneficiaries]
+      summary: Create a beneficiary
+      description: The full account number is encrypted at rest and is never returned by this API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, category, bank_name, account_number]
+              properties:
+                name: { type: string, maxLength: 150 }
+                category: { type: string, maxLength: 50 }
+                bank_name: { type: string, maxLength: 120 }
+                bank_code: { type: [string, 'null'], maxLength: 20 }
+                account_number: { type: string, minLength: 6, maxLength: 34 }
+                account_name: { type: [string, 'null'], maxLength: 150 }
+                narration: { type: [string, 'null'], maxLength: 140 }
+      responses:
+        '201': { description: Beneficiary created; only masked account number returned }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /beneficiaries/{beneficiary}:
+    parameters:
+      - name: beneficiary
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Beneficiaries]
+      summary: Get an owned beneficiary
+      responses:
+        '200': { description: Beneficiary details with masked account number }
+        '404': { description: Beneficiary not found for this user }
+    put:
+      tags: [Beneficiaries]
+      summary: Update an owned beneficiary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, category, bank_name, account_number]
+              properties:
+                name: { type: string }
+                category: { type: string }
+                bank_name: { type: string }
+                bank_code: { type: [string, 'null'] }
+                account_number: { type: string }
+                account_name: { type: [string, 'null'] }
+                narration: { type: [string, 'null'] }
+      responses:
+        '200': { description: Beneficiary updated }
+        '404': { description: Beneficiary not found for this user }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Beneficiaries]
+      summary: Archive an owned beneficiary and pause its split rule
+      responses:
+        '200': { description: Beneficiary archived }
+        '404': { description: Beneficiary not found for this user }
+  /split-rules:
+    get:
+      tags: [Split rules]
+      summary: List split rules ordered by priority
+      parameters:
+        - $ref: '#/components/parameters/Page'
+      responses:
+        '200': { description: Paginated split rule list }
+    post:
+      tags: [Split rules]
+      summary: Create one rule for one owned destination
+      description: Exactly one of wallet_uuid or beneficiary_uuid is required. A destination may have at most one rule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, allocation_type, priority]
+              properties:
+                name: { type: string, maxLength: 100 }
+                wallet_uuid: { type: [string, 'null'], format: uuid }
+                beneficiary_uuid: { type: [string, 'null'], format: uuid }
+                allocation_type: { type: string, enum: [fixed, percentage] }
+                amount: { type: [string, 'null'], example: '2500.00' }
+                percentage: { type: [string, 'null'], example: '15.50' }
+                priority: { type: integer, minimum: 1, maximum: 999 }
+      responses:
+        '201': { description: Split rule created }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /split-rules/{split_rule}:
+    parameters:
+      - name: split_rule
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Split rules]
+      summary: Get an owned split rule
+      responses:
+        '200': { description: Split rule details }
+        '404': { description: Rule not found for this user }
+    put:
+      tags: [Split rules]
+      summary: Update an owned split rule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, allocation_type, priority]
+              properties:
+                name: { type: string }
+                allocation_type: { type: string, enum: [fixed, percentage] }
+                amount: { type: [string, 'null'] }
+                percentage: { type: [string, 'null'] }
+                priority: { type: integer, minimum: 1, maximum: 999 }
+                status: { type: string, enum: [active, paused] }
+      responses:
+        '200': { description: Split rule updated }
+        '404': { description: Rule not found for this user }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Split rules]
+      summary: Delete an owned split rule
+      responses:
+        '200': { description: Split rule deleted }
+        '404': { description: Rule not found for this user }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Sanctum personal access token
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+  schemas:
+    TokenResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            user: { $ref: '#/components/schemas/User' }
+            token: { type: string }
+            token_type: { type: string, example: Bearer }
+            token_expires_at: { type: string, format: date-time }
+        message: { type: string }
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        first_name: { type: string }
+        last_name: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+        email_verified: { type: boolean }
+        country_code: { type: [string, 'null'] }
+        phone_number: { type: [string, 'null'] }
+    PaginatedWallets:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              category: { type: string }
+              target_amount: { type: [string, 'null'], example: '1250.75' }
+              currency: { type: string, example: NGN }
+        links: { type: object }
+        meta: { type: object }
+  responses:
+    Unauthenticated:
+      description: Missing or invalid bearer token
+    ValidationError:
+      description: Validation failed
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string }
+              errors: { type: object, additionalProperties: { type: array, items: { type: string } } }
